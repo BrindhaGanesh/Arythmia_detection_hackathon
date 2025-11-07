@@ -205,6 +205,227 @@ Even with all signal processing, webcam rPPG remains challenging:
 
 ---
 
+### Current Implementation: Tackling Signal Noise
+
+**Our Multi-Stage Noise Reduction Pipeline:**
+
+When raw rPPG data arrives from the CAIRE WebSocket API, it goes through the following processing chain in `src/signal_processor.py`:
+
+#### Stage 1: Raw Signal Cleaning
+```python
+# Input: Noisy rPPG from API (baseline drift, motion artifacts, outliers)
+raw_signal = api_response['advanced']['rppg']
+```
+
+**Problem:** API returns raw facial color fluctuations with:
+- Low-frequency baseline wander (subject movement, lighting drift)
+- High-frequency noise (video compression, quantization)
+- Motion artifacts (head movement, facial expressions)
+- Outliers (sudden lighting changes, frame drops)
+
+#### Stage 2: Bandpass Filtering (0.5-4.0 Hz)
+```python
+filtered = butter_bandpass_filter(signal, lowcut=0.5, highcut=4.0, fs=30, order=4)
+```
+
+**What it does:**
+- **Removes DC offset and trends** below 0.5 Hz (breathing, posture shifts)
+- **Removes high-frequency noise** above 4.0 Hz (video artifacts, electrical noise)
+- **Preserves heart rate band** 0.5-4.0 Hz = 30-240 bpm
+
+**Why 4th order Butterworth:**
+- Flat passband (no ripples in heart rate frequencies)
+- Steep rolloff (aggressive noise rejection)
+- Zero-phase filtering (no temporal distortion)
+
+#### Stage 3: Kalman Filtering
+```python
+kalman_filtered = apply_kalman_filter(
+    signal,
+    process_variance=1e-5,    # Trust signal model (low variance)
+    measurement_variance=0.01  # Expect 1% noise in observations
+)
+```
+
+**What it does:**
+- **State estimation:** Predicts "true" signal value at time t
+- **Measurement update:** Corrects prediction using noisy observation
+- **Optimal smoothing:** Balances model vs data using Kalman gain
+
+**How the recursive algorithm works:**
+```
+1. Predict: x̂_pred = x̂_est (assume constant signal)
+2. Update uncertainty: P_pred = P_est + process_variance
+3. Kalman gain: K = P_pred / (P_pred + measurement_variance)
+4. Correct: x̂_est = x̂_pred + K * (measurement - x̂_pred)
+5. Update uncertainty: P_est = (1 - K) * P_pred
+```
+
+**Effect:**
+- Smooths sudden spikes from motion artifacts
+- Preserves underlying waveform morphology
+- Reduces noise by ~50-60% while maintaining peak structure
+
+**Parameter tuning:**
+- **Low process_variance (1e-5):** "Signal shouldn't change much between samples"
+- **Moderate measurement_variance (0.01):** "Observations are ~1% noisy"
+- These values optimized empirically for webcam rPPG characteristics
+
+#### Stage 4: Detrending
+```python
+detrended = scipy.signal.detrend(signal, type='linear')
+```
+
+**What it does:**
+- Removes linear trends from baseline drift
+- Centers signal around zero mean
+- Prepares for normalization
+
+**Why needed after bandpass:**
+- Some residual drift may remain
+- Ensures zero mean for z-score normalization
+
+#### Stage 5: Segmentation (1000 samples ≈ 33 seconds @ 30 Hz)
+```python
+segments = [signal[i:i+1000] for i in range(0, len(signal)-1000+1, step=250)]
+```
+
+**Why overlap:**
+- 75% overlap (250-sample steps) catches arrhythmia at segment boundaries
+- Provides multiple predictions per time window for confidence estimation
+
+#### Stage 6: Z-Score Normalization
+```python
+normalized = (segment - segment.mean()) / segment.std()
+```
+
+**Critical:** Matches training data preprocessing exactly!
+- Training data: z-scored clinical PPG
+- Inference: must apply identical transform
+- **Early mistake:** We tried [0,1] normalization → 99% false positives
+
+#### Stage 7: Quality Assessment (KL Divergence)
+```python
+kl_div = compute_kl_divergence(normalized_segment, ref_mean=0.5314, ref_std=0.2588)
+
+if kl_div > 2.0:
+    quality = "Poor - Low Confidence"
+elif kl_div > 0.5:
+    quality = "Good - Moderate Confidence"
+else:
+    quality = "Excellent - High Confidence"
+```
+
+**Purpose:** Quantify distribution shift from training data
+- Acts as quality gate for predictions
+- High KL → warn user about low confidence
+
+---
+
+### Current Results
+
+**On Clinical PPG Test Data:**
+- CNN-BiLSTM: 99.2% accuracy
+- CNN-TCN: 98.8% accuracy
+- KL divergence: ~0.1-0.3 (excellent match)
+
+**On Webcam rPPG (After All Processing):**
+- Heart rate detection: Works reliably when face visible
+- KL divergence: 1.5-3.5 (moderate to poor match)
+- Arrhythmia predictions: 80-99% arrhythmia (high false positive rate)
+
+**Why the gap persists:**
+- Kalman filter reduces noise but can't recover signal fidelity lost at capture
+- Bandpass removes artifacts but can't restore blurred peak morphology
+- Fundamental SNR difference: sensor 20-30dB vs webcam 5-10dB
+- Model has never seen this type of degradation during training
+
+---
+
+### Future Improvements
+
+**Short-term (Implementable Now):**
+
+1. **Adaptive Kalman Parameters**
+   ```python
+   # Adjust variance based on signal quality
+   if hr_confidence < 0.7:
+       measurement_variance *= 2  # Trust observations less
+   ```
+
+2. **Multi-stage Filtering**
+   ```python
+   # Cascaded filtering for heavy noise
+   signal = bandpass(signal)
+   signal = kalman_filter(signal)
+   signal = savitzky_golay_filter(signal)  # Polynomial smoothing
+   ```
+
+3. **Peak Enhancement**
+   ```python
+   # Sharpen peaks before model inference
+   from scipy.ndimage import gaussian_laplace
+   enhanced = signal - 0.3 * gaussian_laplace(signal, sigma=2)
+   ```
+
+4. **Ensemble with Quality Weights**
+   ```python
+   # Weight predictions by KL divergence
+   confidence = 1.0 / (1.0 + kl_divergence)
+   final_pred = weighted_ensemble([model1, model2], weights=[confidence, 1-confidence])
+   ```
+
+**Medium-term (Requires Data Collection):**
+
+5. **Domain Adaptation via Fine-tuning**
+   - Collect 100-200 labeled webcam rPPG segments
+   - Freeze CNN layers, fine-tune only BiLSTM and classifier
+   - Use `src/finetune_webcam.py` (already implemented)
+
+6. **Adversarial Domain Adaptation**
+   ```python
+   # Train domain discriminator: clinical vs webcam
+   # Add gradient reversal to confuse discriminator
+   # Forces model to learn domain-invariant features
+   ```
+
+7. **Noise-Augmented Training**
+   - Add synthetic noise to clinical PPG during training
+   - Match webcam noise characteristics (Gaussian + motion artifacts)
+   - Model learns to be robust to degradation
+
+**Long-term (Research Directions):**
+
+8. **Signal Quality Index (SQI) Model**
+   - Separate CNN to predict signal quality score
+   - Only run arrhythmia model if SQI > threshold
+   - Rejects unreliable segments automatically
+
+9. **Wavelet Denoising**
+   ```python
+   # Multi-resolution decomposition
+   coeffs = pywt.wavedec(signal, 'db4', level=5)
+   # Threshold small coefficients (noise)
+   # Reconstruct cleaner signal
+   ```
+
+10. **Physiologically-Constrained Models**
+    - Add loss terms enforcing heart rate consistency
+    - Penalize predictions inconsistent with detected HR
+    - Incorporate cardiac cycle constraints
+
+11. **Transfer Learning from Related Domains**
+    - Pre-train on PPG + ECG data
+    - Pre-train on video HR estimation datasets
+    - Transfer knowledge to arrhythmia detection
+
+**The Fundamental Tradeoff:**
+- More aggressive filtering → cleaner signal, but risk removing real arrhythmia patterns
+- Less filtering → preserve patterns, but model confused by noise
+- Current implementation: Conservative filtering + quality warnings
+
+---
+
 ### Interactive launcher
 
 Run everything from a single menu:
