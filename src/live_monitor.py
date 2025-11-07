@@ -9,13 +9,69 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import time
 from pathlib import Path
 from typing import Tuple
 
 import os
+import ctypes
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+_QT_DLL_HANDLES: list[object] = []
+_QT_PRELOADS: list[ctypes.WinDLL] = []
+
+
+def ensure_qt_plugin_path() -> str | None:
+    """
+    Point Qt to the bundled platform plugins (e.g., the Windows plugin) inside PyQt6.
+    Conda installs often omit this path, which leads to the "plugin 'windows' not found" crash.
+    """
+    spec = importlib.util.find_spec("PyQt6")
+    if not spec or not spec.origin:
+        return None
+    base_dir = Path(spec.origin).resolve().parent / "Qt6"
+    plugin_dir = base_dir / "plugins"
+    if not plugin_dir.exists():
+        return None
+    platforms_dir = plugin_dir / "platforms"
+    effective_dir = platforms_dir if platforms_dir.exists() else plugin_dir
+    bin_dir = base_dir / "bin"
+    if bin_dir.exists():
+        for candidate in ("Qt6Core.dll", "Qt6Gui.dll", "Qt6Widgets.dll"):
+            dll_path = bin_dir / candidate
+            if dll_path.exists():
+                try:
+                    _QT_PRELOADS.append(ctypes.WinDLL(str(dll_path)))
+                except OSError:
+                    pass
+        if hasattr(os, "add_dll_directory"):
+            try:
+                handle = os.add_dll_directory(str(bin_dir))
+                _QT_DLL_HANDLES.append(handle)
+            except FileNotFoundError:
+                pass
+        raw_path = os.environ.get("PATH", "")
+        path_entries = [entry for entry in raw_path.split(os.pathsep) if entry] if raw_path else []
+        filtered_entries = [entry for entry in path_entries if "miktex" not in entry.lower()]
+        if str(bin_dir) not in filtered_entries:
+            filtered_entries.insert(0, str(bin_dir))
+        else:
+            filtered_entries.remove(str(bin_dir))
+            filtered_entries.insert(0, str(bin_dir))
+        os.environ["PATH"] = os.pathsep.join(filtered_entries)
+    current = os.environ.get("QT_QPA_PLATFORM_PLUGIN_PATH")
+    if current:
+        paths = current.split(os.pathsep)
+        if str(effective_dir) not in paths:
+            os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = os.pathsep.join([str(effective_dir), *paths])
+    else:
+        os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(effective_dir)
+    return str(effective_dir)
+
+
+QT_PLUGIN_DIR = ensure_qt_plugin_path()
 
 import numpy as np
 import torch
@@ -23,6 +79,9 @@ import torch.nn.functional as F
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from PyQt6 import QtCore, QtGui, QtWidgets
+
+if QT_PLUGIN_DIR:
+    QtCore.QCoreApplication.addLibraryPath(QT_PLUGIN_DIR)
 
 from deep_models import CNNBiLSTM, CNNTCN
 

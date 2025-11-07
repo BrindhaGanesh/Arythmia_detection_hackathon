@@ -7,7 +7,7 @@ All Python sources live under `src/` and share the same `data/` and `models/` di
 
 ### Folder layout
 
-```
+```text
 ppg_arrhythmia_notebook/
 ├── data/                     # Provided numpy segments/labels (not included in repo)
 ├── models/
@@ -43,12 +43,14 @@ python main.py
 ```
 
 Menu options:
+
 1. **Analyze dataset** – runs `src/analyze_data.py`.
 2. **Train RandomForest + XGBoost** – full classical pipeline (CPU by default; export `FORCE_GPU=1` to require CUDA-enabled XGBoost).
 3. **Train CNN-BiLSTM** – deep pipeline (automatically uses CUDA if available).
 4. **Train CNN+TCN** – lightweight Temporal Convolutional variant with dilated residual blocks.
 5. **Benchmark saved models** – evaluates both classical and deep models on any split.
 6. **Launch live dashboard** – select between synthetic signals or looping through the provided dataset; a small PyQt6 window streams waveforms and flags anomalies.
+7. **Launch integrated webcam monitor** – captures real webcam video via WebSocket API, extracts rPPG, and runs model inference in real-time.
 
 Each menu item simply invokes the corresponding script under `src/`, so you can also run them manually:
 
