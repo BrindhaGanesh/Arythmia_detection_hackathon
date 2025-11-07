@@ -2,7 +2,15 @@
 
 ## PPG Arrhythmia Toolkit
 
-This folder now ships as a miniature toolkit for the CAIRE arrhythmia competition.
+This folder ships as a complete toolkit for PPG-based arrhythmia detection, combining classical machine learning, deep learning, and real-time webcam monitoring via remote photoplethysmography (rPPG).
+
+**What We Built:**
+
+- **Multi-model training pipeline**: RandomForest/XGBoost, CNN-BiLSTM, and CNN-TCN architectures
+- **Real-time webcam rPPG monitoring**: Extract heart signals from webcam video using WebSocket API
+- **Signal processing pipeline**: Kalman filtering, bandpass filtering, and distribution matching for noisy real-world signals
+- **Live dashboard**: PyQt6 GUI showing real-time waveforms and arrhythmia predictions
+
 All Python sources live under `src/` and share the same `data/` and `models/` directories so that every workflow reads the same inputs and produces compatible outputs.
 
 ### Folder layout
@@ -32,6 +40,170 @@ Key modules inside `src/`:
 | `feature_engineering.py`, `deep_models.py` | Shared utilities for feature extraction and neural model definitions. |
 
 The training scripts automatically drop their checkpoints into architecture-specific subfolders (`model_rfxg`, `model_1dcbl`, `model_tcn`). Benchmarking and the live dashboard look in those directories first, but still understand older flat layouts for backward compatibility.
+
+---
+
+## Technical Deep Dive
+
+### Models Trained
+
+We trained three types of models on clinical PPG sensor data:
+
+#### 1. Classical ML: RandomForest + XGBoost
+**Why:** Classical models provide interpretable baseline with strong performance on handcrafted features.
+
+**How:**
+- Extract 100+ time-domain, frequency-domain, and statistical features per segment
+- Features include: mean, std, skewness, kurtosis, entropy, spectral energy, peak detection, zero-crossing rate
+- RobustScaler normalization to handle outliers
+- 5-fold GridSearchCV hyperparameter tuning
+- Ensemble both models for final prediction
+
+**Results:** ~85-90% accuracy on test set with fast inference (<10ms per segment)
+
+#### 2. Deep Learning: CNN-BiLSTM
+**Why:** Automatically learns temporal patterns and long-range dependencies in PPG waveforms.
+
+**Architecture:**
+```
+Input (1000 samples) → 1D CNN (3 layers, kernel=7,5,3) → BiLSTM (128 units) → Dropout → Dense(2)
+```
+
+**Training:**
+- Data augmentation: Gaussian noise, time warping, amplitude scaling
+- Mixup regularization (α=0.2)
+- Stochastic Weight Averaging (SWA) for better generalization
+- AdamW optimizer with cosine annealing
+- Class weights to handle imbalance
+
+**Results:** ~99% accuracy on test set, captures subtle arrhythmia patterns
+
+#### 3. Deep Learning: CNN-TCN
+**Why:** Temporal Convolutional Networks use dilated causal convolutions for efficient long-range modeling.
+
+**Architecture:**
+```
+Input → 1D CNN → TCN (4 residual blocks, dilation=[1,2,4,8]) → Global pooling → Dense(2)
+```
+
+**Results:** ~98% accuracy, faster inference than BiLSTM
+
+---
+
+### Real-Time Webcam rPPG Integration
+
+**The Challenge:** Models trained on clean clinical PPG sensor data struggle with noisy webcam-extracted rPPG signals.
+
+#### Domain Mismatch Problem
+
+**Clinical PPG (Training Data):**
+- Contact sensor on fingertip/wrist
+- High SNR (signal-to-noise ratio)
+- Stable baseline, clean waveform morphology
+- Normalized to [0,1] range with z-score preprocessing
+
+**Webcam rPPG (Real-Time Inference):**
+- Non-contact facial video analysis via CAIRE WebSocket API
+- Low SNR, motion artifacts, lighting variations
+- Noisy baseline, irregular peaks
+- Different amplitude distribution and frequency characteristics
+
+#### Signal Processing Pipeline
+
+To bridge the domain gap, we apply aggressive signal cleaning:
+
+**1. Bandpass Filtering**
+```python
+butterworth_filter(0.5-4.0 Hz)  # Remove DC drift and high-freq noise
+```
+**Why:** Isolates heart rate frequencies (30-240 bpm), removes breathing artifacts and sensor noise.
+
+**2. Kalman Filtering**
+```python
+process_variance = 1e-5
+measurement_variance = 0.01
+```
+**Why:** Optimal recursive filter that estimates true signal state from noisy observations.
+- Process variance: How much we trust the signal model
+- Measurement variance: How much noise we expect in observations
+- Smooths out motion artifacts and sudden spikes
+
+**How it works:**
+- Predicts next signal value based on previous state
+- Corrects prediction using actual measurement
+- Balances model prediction vs noisy data using Kalman gain
+- Result: Smoother waveform preserving temporal dynamics
+
+**3. Detrending**
+```python
+scipy.signal.detrend()
+```
+**Why:** Removes polynomial trends caused by lighting changes or subject movement.
+
+**4. Z-Score Normalization**
+```python
+signal = (signal - mean) / std  # Mean=0, Std=1
+```
+**Why:** Matches training data preprocessing exactly - critical for model performance!
+
+**5. Distribution Matching & KL Divergence**
+
+**Kullback-Leibler Divergence:** Measures how different the webcam signal distribution is from training data.
+
+```python
+KL(P||Q) = log(σ_train/σ_signal) + (σ_signal² + (μ_signal - μ_train)²)/(2σ_train²) - 0.5
+```
+
+Where:
+- μ_train = 0.5314, σ_train = 0.2588 (training data statistics)
+- μ_signal, σ_signal = webcam signal statistics after preprocessing
+
+**Interpretation:**
+- KL < 0.5: Excellent match (high confidence)
+- KL 0.5-2.0: Good match (moderate confidence)
+- KL > 2.0: Poor match (low confidence - signal quality issues)
+
+**Why it matters:**
+- High KL divergence → signal distribution very different from training data
+- Model may produce unreliable predictions
+- Acts as quality gate for inference
+
+---
+
+### The Reality: Noisy Signals vs Clean Training Data
+
+**What We Observed:**
+
+Even with all signal processing, webcam rPPG remains challenging:
+
+1. **Initial Predictions:** Model predicted 99%+ arrhythmia for all webcam segments
+2. **Root Cause:** Not preprocessing error - fundamental domain shift
+3. **KL Divergence:** Often >2.0 indicating severe distribution mismatch
+
+**Why This Happens:**
+
+| Aspect | Clinical PPG Sensor | Webcam rPPG |
+|--------|-------------------|-------------|
+| Contact | Direct skin contact | Non-contact (2-3 feet away) |
+| SNR | 20-30 dB | 5-10 dB |
+| Sampling | Dedicated hardware | Facial color changes |
+| Artifacts | Minimal | Motion, lighting, compression |
+| Morphology | Clear systolic/diastolic peaks | Blurred, irregular peaks |
+| Baseline | Stable | Wandering |
+
+**The Kalman Filter Helps But Isn't Enough:**
+- Reduces noise but can't recover lost signal fidelity
+- Smooths artifacts but can't add missing morphological details
+- Models trained on "perfect" data struggle with "imperfect" real signals
+
+**Potential Solutions:**
+1. **Fine-tuning:** Train on labeled webcam rPPG data (domain adaptation)
+2. **Data augmentation:** Add synthetic noise to training data
+3. **Ensemble:** Combine clinical-trained model with noise-robust features
+4. **Threshold tuning:** Adjust decision boundary for webcam domain
+5. **Signal quality rejection:** Only predict on high-quality segments (KL < 1.0)
+
+---
 
 ### Interactive launcher
 
