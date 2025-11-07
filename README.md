@@ -1,13 +1,15 @@
+# Hackathon - PPG Arrhythmia Detection
+
 ## PPG Arrhythmia Toolkit
 
-This folder now ships as a miniature toolkit for the CAIRE arrhythmia competition.  
+This folder now ships as a miniature toolkit for the CAIRE arrhythmia competition.
 All Python sources live under `src/` and share the same `data/` and `models/` directories so that every workflow reads the same inputs and produces compatible outputs.
 
 ### Folder layout
 
 ```
 ppg_arrhythmia_notebook/
-├── data/                     # Provided numpy segments/labels
+├── data/                     # Provided numpy segments/labels (not included in repo)
 ├── models/
 │   ├── model_rfxg/           # RandomForest/XGBoost artifacts (scaler, pickled models, reports)
 │   ├── model_1dcbl/          # CNN-BiLSTM checkpoints, SWA weights, confusion matrices, metrics
@@ -67,9 +69,9 @@ python src/live_monitor.py --source dataset --dataset-split test --interval 900
   conda activate hackenv
   ```
 
-- Install the Python dependencies listed in the competition starter (NumPy, SciPy, pandas, matplotlib, seaborn, scikit-learn, PyTorch, XGBoost, PyQt6, tqdm, joblib).  
-- Classical training extracts thousands of features and runs 5-fold GridSearchCV over 144 combinations, so expect several CPU-hours unless you shrink the grid.  
-- Deep training writes checkpoints to `models/`. The benchmark and dashboard scripts expect these files, so train at least once before running them.  
-- `live_monitor.py` defaults to synthetic signals with occasional arrhythmic spikes. Launch it with `--source dataset` to visualize “real” weird beats straight from the provided splits.
+- Install the Python dependencies listed in the competition starter (NumPy, SciPy, pandas, matplotlib, seaborn, scikit-learn, PyTorch, XGBoost, PyQt6, tqdm, joblib).
+- Classical training extracts thousands of features and runs 5-fold GridSearchCV over 144 combinations, so expect several CPU-hours unless you shrink the grid.
+- Deep training writes checkpoints to `models/`. The benchmark and dashboard scripts expect these files, so train at least once before running them.
+- `live_monitor.py` defaults to synthetic signals with occasional arrhythmic spikes. Launch it with `--source dataset` to visualize "real" weird beats straight from the provided splits.
 
 Happy experimenting!
